@@ -341,6 +341,12 @@ def main():
     if not fix_info:
         print("warning: no fix_info.json found; 'Fixes in' column will show 'unknown' everywhere", file=sys.stderr)
 
+    # Publish the same data as a machine-readable static file at the site root.
+    # Written even when empty so consumers get valid JSON rather than a 404.
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "fix_info.json"), "w", encoding="utf-8") as fh:
+        json.dump(fix_info, fh, indent=2)
+
     for rel in releases:
         render_release_page(rel, out_dir, fix_info)
     render_index(releases, out_dir)
