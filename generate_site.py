@@ -23,6 +23,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sys
 
 EXCULPATORY = ("not_affected", "fixed")
@@ -346,6 +347,11 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, "fix_info.json"), "w", encoding="utf-8") as fh:
         json.dump(fix_info, fh, indent=2)
+
+    # Per-tag scan results (every swept tag, not just pinned ones), if present.
+    tags_src = os.path.join(reports_dir, "tags")
+    if os.path.isdir(tags_src):
+        shutil.copytree(tags_src, os.path.join(out_dir, "tags"), dirs_exist_ok=True)
 
     for rel in releases:
         render_release_page(rel, out_dir, fix_info)

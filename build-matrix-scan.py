@@ -170,6 +170,113 @@ def write_and_scan(pairs_by_ref, label):
     return {r["target"]: r for r in (doc.get("results") or []) if r and r.get("target")}
 
 
+def registry_stripped(repo):
+    """docker.io/rancher/hardened-coredns -> rancher/hardened-coredns. Clusters
+    report registry.rancher.com/..., so the published key carries no host."""
+    first, _, rest = repo.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        return rest
+    return repo
+
+
+def finding_ids(f):
+    """Every alias of a finding, primary id first: vexscan reports Go-DB IDs
+    (GO-...) where other scanners report the CVE, so consumers need both."""
+    ids = []
+    for v in [f.get("id"), f.get("cve"), f.get("go_id"), *(f.get("upstream") or [])]:
+        if v and v not in ids:
+            ids.append(v)
+    return ids
+
+
+def finding_basis(f):
+    if f.get("status") == "not_present":
+        return f.get("method") or f.get("justification")
+    vex = f.get("vex") or {}
+    if vex.get("status") in EXCULPATORY:
+        return "vex:" + (vex.get("justification") or vex["status"])
+    return None
+
+
+def tag_findings(result):
+    """Compact, de-duplicated per-finding records for one scanned image."""
+    out, seen = [], set()
+    for f in result.get("findings") or []:
+        ids = finding_ids(f)
+        if not ids:
+            continue
+        affected = is_affected(f)
+        rec = {
+            "ids": ids,
+            "severity": f.get("severity"),
+            "package": f.get("package"),
+            "version": f.get("version"),
+            "status": "affected" if affected else "ruled_out",
+            "basis": None if affected else finding_basis(f),
+            "fixed_in_tag": None,
+        }
+        key = (ids[0], rec["package"], rec["version"], rec["status"], rec["basis"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
+    return out
+
+
+def write_tag_files(results, repo_range, repo_current_tags, out_dir):
+    """One file per component repo, tags/<repo path>.json, holding an entry
+    for every tag the sweep scanned -- not just the ones releases pin."""
+    index = []
+    for repo, current_tags in sorted(repo_current_tags.items()):
+        tags_range = repo_range.get(repo)
+        complete = bool(tags_range)
+        tags = tags_range if complete else sorted(current_tags)
+        entries = {}
+        for t in tags:
+            res = results.get(f"{repo}:{t}")
+            if res is None:
+                entries[t] = {"scan_failed": True, "findings": []}
+            else:
+                entries[t] = {"findings": tag_findings(res)}
+        if complete:
+            # alias sets still affected at each tag; a failed tag is skipped,
+            # as in fix_info.json, so one missing build doesn't hide a fix.
+            affected_at = {
+                t: {i for r in e["findings"] if r["status"] == "affected" for i in r["ids"]}
+                for t, e in entries.items() if not e.get("scan_failed")
+            }
+            for i, t in enumerate(tags):
+                for rec in entries[t]["findings"]:
+                    if rec["status"] != "affected":
+                        continue
+                    for later in tags[i + 1:]:
+                        later_aff = affected_at.get(later)
+                        if later_aff is None:
+                            continue
+                        if not any(a in later_aff for a in rec["ids"]):
+                            rec["fixed_in_tag"] = later
+                            break
+        path = registry_stripped(repo)
+        doc = {
+            "repo": path,
+            "range": {
+                "complete": complete,
+                "scanned_from": tags[0] if tags else None,
+                "scanned_to": tags[-1] if tags else None,
+            },
+            "tags": entries,
+        }
+        dest = os.path.join(out_dir, "tags", path + ".json")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, separators=(",", ":"))
+        index.append({"repo": path, "file": f"tags/{path}.json",
+                      "complete": complete, "tags": len(entries)})
+    with open(os.path.join(out_dir, "tags", "index.json"), "w", encoding="utf-8") as fh:
+        json.dump(index, fh, separators=(",", ":"))
+    print(f"  wrote {len(index)} per-tag file(s) under {out_dir}/tags/")
+
+
 def main():
     dirs = sys.argv[1:]
     if not dirs:
@@ -326,6 +433,9 @@ def main():
     with open(fix_info_path, "w", encoding="utf-8") as fh:
         json.dump(fix_info, fh)
     print(f"  wrote {fix_info_path}")
+
+    print("=== Writing per-tag files ===")
+    write_tag_files(results, repo_range, repo_current_tags, WORK_DIR)
 
     return 0
 
