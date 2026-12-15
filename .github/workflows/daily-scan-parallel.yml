@@ -28,6 +28,10 @@ permissions:
 
 env:
   VEXSCAN_VERSION: v0.24.5
+  # Scan rancher/* from registry.rancher.com instead of Docker Hub (no Docker
+  # Hub pull limits; also where -prime tags live). Names in the output stay
+  # docker.io/... -- see SCAN_REGISTRY in build-matrix-scan.py.
+  SCAN_REGISTRY: registry.rancher.com
 
 jobs:
   plan:
@@ -85,8 +89,6 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Install skopeo
         run: sudo apt-get update && sudo apt-get install -y skopeo
-      - name: Log in to Docker Hub
-        run: skopeo login docker.io -u "${{ secrets.DOCKERHUB_USERNAME }}" -p "${{ secrets.DOCKERHUB_TOKEN }}"
       - uses: actions/download-artifact@v4
         with:
           name: plan

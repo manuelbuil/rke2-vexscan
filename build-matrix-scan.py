@@ -53,6 +53,36 @@ EXCULPATORY = ("not_affected", "fixed")
 EXCLUDED_COMPONENTS = {"rke2-runtime", "hardened-kubernetes"}
 
 
+# Optional: scan images from another registry than the one the fleet lists
+# name (they say docker.io/...). SCAN_REGISTRY=registry.rancher.com pulls
+# rancher/* from there instead, avoiding Docker Hub's pull limits. Everything
+# downstream (reports, fix_info.json, tags/) keeps the docker.io/ names:
+# refs are rewritten only for the vexscan batch, and targets are mapped back.
+SCAN_REGISTRY = os.environ.get("SCAN_REGISTRY", "").strip().rstrip("/")
+
+
+def to_scan_ref(ref):
+    if SCAN_REGISTRY and ref.startswith("docker.io/"):
+        return SCAN_REGISTRY + "/" + ref[len("docker.io/"):]
+    return ref
+
+
+def from_scan_target(target):
+    if SCAN_REGISTRY and target.startswith(SCAN_REGISTRY + "/"):
+        return "docker.io/" + target[len(SCAN_REGISTRY) + 1:]
+    return target
+
+
+def results_by_target(doc):
+    """{canonical target: result}, undoing the SCAN_REGISTRY rewrite."""
+    out = {}
+    for r in doc.get("results") or []:
+        if r and r.get("target"):
+            r["target"] = from_scan_target(r["target"])
+            out[r["target"]] = r
+    return out
+
+
 def component_name_of(ref):
     return ref.rsplit("/", 1)[-1].rsplit(":", 1)[0]
 
@@ -143,6 +173,18 @@ def run_vexscan(batch_file, out_file):
     if not os.path.isfile(out_file) or os.path.getsize(out_file) == 0:
         sys.stderr.write(proc.stderr)
         raise SystemExit(f"vexscan produced no output for {batch_file} (exit {proc.returncode})")
+    # vexscan's stderr is otherwise swallowed (it is piped, not inherited), so
+    # surface its per-image errors here, de-duplicated and truncated: without
+    # this the job log only says "some images were not scanned".
+    errors = []
+    for line in proc.stderr.splitlines():
+        line = line.strip()
+        if line.lower().startswith("error") and line not in errors:
+            errors.append(line)
+    if errors:
+        print(f"  {len(errors)} error(s) reported by vexscan:")
+        for line in errors:
+            print(f"    {line[:400]}")
     if proc.returncode != 0:
         print(f"  (vexscan exited {proc.returncode}: some image(s) in this batch were not scanned cleanly -- see failures in the output)")
 
@@ -161,13 +203,14 @@ def write_and_scan(pairs_by_ref, label):
     batch_file = os.path.join(WORK_DIR, f"_{label}.txt")
     with open(batch_file, "w", encoding="utf-8") as fh:
         for ref, rest in pairs_by_ref.items():
+            ref = to_scan_ref(ref)
             fh.write(f"{ref} {rest}\n" if rest else f"{ref}\n")
     scan_file = os.path.join(WORK_DIR, f"_{label}.scan.json")
     print(f"--- {label}: {len(pairs_by_ref)} image(s) ---")
     run_vexscan(batch_file, scan_file)
     with open(scan_file, encoding="utf-8") as fh:
         doc = json.load(fh)
-    return {r["target"]: r for r in (doc.get("results") or []) if r and r.get("target")}
+    return results_by_target(doc)
 
 
 def registry_stripped(repo):
@@ -280,6 +323,7 @@ def write_tag_files(results, repo_range, repo_current_tags, out_dir):
 def write_batch(pairs_by_ref, path):
     with open(path, "w", encoding="utf-8") as fh:
         for ref, rest in pairs_by_ref.items():
+            ref = to_scan_ref(ref)
             fh.write(f"{ref} {rest}\n" if rest else f"{ref}\n")
 
 
@@ -411,7 +455,7 @@ def main():
             if name.startswith("_shard-") and name.endswith(".scan.json"):
                 with open(os.path.join(WORK_DIR, name), encoding="utf-8") as fh:
                     doc = json.load(fh)
-                results.update({r["target"]: r for r in (doc.get("results") or []) if r and r.get("target")})
+                results.update(results_by_target(doc))
                 print(f"  merged {name}")
     else:
         results = write_and_scan(scan_pairs, "sweep")
