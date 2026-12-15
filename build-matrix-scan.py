@@ -277,10 +277,47 @@ def write_tag_files(results, repo_range, repo_current_tags, out_dir):
     print(f"  wrote {len(index)} per-tag file(s) under {out_dir}/tags/")
 
 
+def write_batch(pairs_by_ref, path):
+    with open(path, "w", encoding="utf-8") as fh:
+        for ref, rest in pairs_by_ref.items():
+            fh.write(f"{ref} {rest}\n" if rest else f"{ref}\n")
+
+
+def make_shards(scan_pairs, n):
+    """Greedy-balance whole repos across n shards (largest repo first). Tags of
+    one repo share base layers, so keeping them together saves pulls."""
+    by_repo = {}
+    for ref, rest in scan_pairs.items():
+        by_repo.setdefault(repo_of(ref), {})[ref] = rest
+    shards = [{} for _ in range(n)]
+    for repo in sorted(by_repo, key=lambda r: -len(by_repo[r])):
+        min(shards, key=len).update(by_repo[repo])
+    return shards
+
+
+USAGE = """Usage:
+  build-matrix-scan.py <release-dir>...                  scan + report in one process
+  build-matrix-scan.py --plan N <release-dir>...         resolve tags, write N shard batches, stop
+  build-matrix-scan.py --scan-shard BATCH OUT            scan one shard batch with vexscan
+  build-matrix-scan.py --merge <release-dir>...          build reports from shard results
+"""
+
+
 def main():
-    dirs = sys.argv[1:]
+    args = sys.argv[1:]
+    plan_shards = 0
+    merge = False
+    if args[:1] == ["--scan-shard"] and len(args) == 3:
+        os.makedirs(os.path.dirname(os.path.abspath(args[2])), exist_ok=True)
+        run_vexscan(args[1], args[2])
+        return 0
+    if args[:1] == ["--plan"] and len(args) >= 3:
+        plan_shards, args = int(args[1]), args[2:]
+    elif args[:1] == ["--merge"]:
+        merge, args = True, args[1:]
+    dirs = args
     if not dirs:
-        print("Usage: build-matrix-scan.py <release-dir> [<release-dir> ...]", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 1
 
     release_lines = {d: read_lines(d) for d in dirs}
@@ -302,10 +339,15 @@ def main():
     with open(refs_file, "w", encoding="utf-8") as fh:
         fh.write("\n".join(all_current_refs) + "\n")
     tags_file = os.path.join(WORK_DIR, "_tags.json")
-    proc = subprocess.run(
-        [os.path.join(SCRIPT_DIR, "check-latest-tags"), refs_file, "-o", tags_file],
-        stderr=subprocess.PIPE, text=True,
-    )
+    if merge and os.path.isfile(tags_file):
+        # Reuse the plan job's tag histories so merge sees the exact range
+        # that was scanned, even if a tag was published in between.
+        proc = subprocess.CompletedProcess([], 0, stderr="")
+    else:
+        proc = subprocess.run(
+            [os.path.join(SCRIPT_DIR, "check-latest-tags"), refs_file, "-o", tags_file],
+            stderr=subprocess.PIPE, text=True,
+        )
     tag_entries = []
     if proc.returncode == 0 and os.path.isfile(tags_file):
         with open(tags_file, encoding="utf-8") as fh:
@@ -358,7 +400,21 @@ def main():
     print(f"  {len(repo_current_tags)} component(s), {len(all_current_refs)} pinned reference(s), "
           f"{len(scan_pairs)} image(s) to scan (exhaustive per-component ranges)")
 
-    results = write_and_scan(scan_pairs, "sweep")
+    if plan_shards:
+        for k, shard in enumerate(make_shards(scan_pairs, plan_shards)):
+            write_batch(shard, os.path.join(WORK_DIR, f"_shard-{k}.txt"))
+            print(f"  shard {k}: {len(shard)} image(s)")
+        return 0
+    if merge:
+        results = {}
+        for name in sorted(os.listdir(WORK_DIR)):
+            if name.startswith("_shard-") and name.endswith(".scan.json"):
+                with open(os.path.join(WORK_DIR, name), encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                results.update({r["target"]: r for r in (doc.get("results") or []) if r and r.get("target")})
+                print(f"  merged {name}")
+    else:
+        results = write_and_scan(scan_pairs, "sweep")
     affected_by_ref = {ref: affected_cve_ids(r) for ref, r in results.items()}
 
     # --- Reconstruct each release's own report --------------------------

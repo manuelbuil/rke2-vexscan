@@ -86,7 +86,10 @@ done
 
 echo
 echo "=== Scanning (shared, de-duplicated across the matrix) ==="
-python3 "$script_dir/build-matrix-scan.py" "${dirs[@]}"
+# MATRIX_PY_ARGS lets the parallel workflow pass e.g. "--plan 3" through
+# (deliberately unquoted: it is a flag list, empty for the normal one-process run).
+# shellcheck disable=SC2086
+python3 "$script_dir/build-matrix-scan.py" ${MATRIX_PY_ARGS:-} "${dirs[@]}"
 status=$?
 
 echo

@@ -1,0 +1,136 @@
+name: Daily RKE2 CVE lookup (parallel scan experiment)
+
+# Same pipeline as daily-scan.yml, but the vexscan sweep is split across N
+# matrix shards. Manual only and it does NOT deploy to Pages: it uploads the
+# rendered site as an artifact, so it can be timed against daily-scan.yml and
+# its output diffed, without touching the live site.
+#
+#   plan  -> fleet lists, tag histories, N shard batches
+#   scan  -> one vexscan run per shard, in parallel
+#   merge -> per-release reports, fix_info.json, tags/, site
+
+on:
+  workflow_dispatch:
+    inputs:
+      minors:
+        description: 'RKE2 minor versions to scan, space-separated'
+        required: false
+        type: string
+        default: '1.36 1.37'
+      shards:
+        description: 'Number of parallel scan shards'
+        required: false
+        type: string
+        default: '3'
+
+permissions:
+  contents: read
+
+env:
+  VEXSCAN_VERSION: v0.24.5
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Install PyYAML and Helm
+        uses: azure/setup-helm@v4
+      - run: pip install pyyaml
+      - name: Log in to Docker Hub
+        run: skopeo login docker.io -u "${{ secrets.DOCKERHUB_USERNAME }}" -p "${{ secrets.DOCKERHUB_TOKEN }}"
+      - name: Plan the sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_PY_ARGS: --plan ${{ inputs.shards }}
+        run: |
+          chmod +x list-releases scan-matrix.sh build-matrix-scan.py check-latest-tags gen-rke2-vexscan
+          ./list-releases ${{ inputs.minors }} | ./scan-matrix.sh
+      - id: m
+        run: |
+          echo "matrix={\"shard\":[$(seq -s, 0 $(( ${{ inputs.shards }} - 1 )))]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: reports/releases
+          retention-days: 3
+
+  scan:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Install vexscan and govulncheck
+        run: |
+          go install "github.com/cwayne18/vexscan@${VEXSCAN_VERSION}"
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Log in to Docker Hub
+        run: skopeo login docker.io -u "${{ secrets.DOCKERHUB_USERNAME }}" -p "${{ secrets.DOCKERHUB_TOKEN }}"
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: reports/releases
+      - name: Scan shard ${{ matrix.shard }}
+        run: |
+          python3 build-matrix-scan.py --scan-shard \
+            reports/releases/_shard-${{ matrix.shard }}.txt \
+            reports/releases/_shard-${{ matrix.shard }}.scan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: reports/releases/_shard-${{ matrix.shard }}.scan.json
+          retention-days: 3
+
+  merge:
+    needs: [plan, scan]
+    # Merge even if a shard job failed outright: its images then show up as
+    # "not scanned" failures instead of losing the whole run.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: reports/releases
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: reports/releases
+          merge-multiple: true
+      - name: Build reports and site
+        run: |
+          dirs=()
+          for d in reports/releases/*/; do [ -f "$d/release.txt" ] && dirs+=("${d%/}"); done
+          python3 build-matrix-scan.py --merge "${dirs[@]}"
+          python3 generate_site.py reports/releases site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: site
+          retention-days: 7
