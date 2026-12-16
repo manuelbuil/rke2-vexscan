@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sys
+import urllib.request
 
 EXCULPATORY = ("not_affected", "fixed")
 SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "UNKNOWN": 2, "MEDIUM": 3, "LOW": 4, "NONE": 5}
@@ -172,6 +173,72 @@ def advisory_url(ident):
 
 def badge(sev):
     return '<span class="badge badge-%s">%s</span>' % (esc(sev), esc(sev))
+
+
+def repo_and_tag(ref):
+    """docker.io/rancher/hardened-coredns:v1.14.7-build20261020 ->
+    ("rancher/hardened-coredns", "v1.14.7-build20261020"), registry host
+    dropped so it matches the tags/ catalog keys. None for a ref without a tag."""
+    if "@" in ref:
+        ref = ref.split("@", 1)[0]
+    name, sep, tag = ref.rpartition(":")
+    if not sep or "/" in tag:
+        return None
+    first, _, rest = name.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        name = rest
+    return name, tag
+
+
+def release_images(dir_path):
+    """Every image the release bundles, from the fleet list the scan was built
+    from (the whole list, including components the scan itself excludes such as
+    rancher/hardened-kubernetes). One entry per distinct repo and tag."""
+    raw = None
+    fleet = os.path.join(dir_path, "fleet.txt")
+    remote = os.path.join(dir_path, "fleet.txt.remote-url")
+    if os.path.isfile(fleet) and os.path.getsize(fleet) > 0:
+        with open(fleet, encoding="utf-8") as fh:
+            raw = fh.read()
+    elif os.path.isfile(remote):
+        with open(remote, encoding="utf-8") as fh:
+            url = fh.read().strip()
+        try:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                raw = resp.read().decode("utf-8")
+        except OSError as exc:
+            print(f"warning: could not fetch {url}: {exc}", file=sys.stderr)
+    if raw is None:
+        return None
+    seen = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        rt = repo_and_tag(line.split(None, 1)[0])
+        if rt:
+            seen[rt] = None
+    return [{"repo": r, "tag": t} for r, t in sorted(seen)]
+
+
+def write_release_files(releases, reports_dir, out_dir):
+    """releases/index.json (newest first) and releases/<slug>.json, tag-only so
+    they can't go stale between scans: the catalog under tags/ holds the CVEs."""
+    rel_dir = os.path.join(out_dir, "releases")
+    os.makedirs(rel_dir, exist_ok=True)
+    index = []
+    for rel in sorted(releases, key=lambda r: (r["major"], r["minor"], r["patch"], r["rn"]), reverse=True):
+        images = release_images(os.path.join(reports_dir, rel["slug"]))
+        if not images:
+            print(f"warning: no image list for {rel['tag']}; not listed in releases/", file=sys.stderr)
+            continue
+        fname = f"{rel['slug']}.json"
+        with open(os.path.join(rel_dir, fname), "w", encoding="utf-8") as fh:
+            json.dump({"release": rel["tag"], "images": images}, fh, separators=(",", ":"))
+        index.append({"release": rel["tag"], "file": f"releases/{fname}"})
+    with open(os.path.join(rel_dir, "index.json"), "w", encoding="utf-8") as fh:
+        json.dump(index, fh, separators=(",", ":"))
+    print(f"Wrote {len(index)} release image list(s) to {out_dir}/releases/")
 
 
 def load_releases(reports_dir):
@@ -356,6 +423,7 @@ def main():
     for rel in releases:
         render_release_page(rel, out_dir, fix_info)
     render_index(releases, out_dir)
+    write_release_files(releases, reports_dir, out_dir)
 
     print(f"Rendered {len(releases)} release page(s) to {out_dir}/")
     return 0
