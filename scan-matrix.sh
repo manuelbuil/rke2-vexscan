@@ -82,6 +82,8 @@ for tag in "${tags[@]}"; do
         failed_gen=$((failed_gen + 1))
         dirs+=("$dir")
     fi
+    # Prime-only tags for this release (no-op unless RKE2_PRIME_ARTIFACTS is set).
+    "$script_dir/gen-prime-images" "$tag" "$dir" || echo "WARNING: gen-prime-images failed for $tag" >&2
 done
 
 echo

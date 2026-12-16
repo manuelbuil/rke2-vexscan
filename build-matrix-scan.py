@@ -107,6 +107,22 @@ def tags_to_scan_for(repo, tags_range, current_tags):
     return [t for t in tags_range if t in keep], [t for t in tags_range if t not in keep]
 
 
+# A repo can carry two tag families that never supersede each other: the
+# public builds (v1.14.5-hardened2, v3.33.1-build2026...) and RKE2 Prime builds
+# (v1.15.2-prime7). Each family is swept, ranged and fix-resolved as its own
+# "stream", so a community cluster is never offered a Prime tag as its fix.
+# Internally a stream is keyed by the repo, plus "#prime" for the Prime family.
+PRIME_TAG_RE = re.compile(r"-prime\d+$")
+
+
+def stream_key(repo, tag):
+    return repo + "#prime" if PRIME_TAG_RE.search(tag) else repo
+
+
+def real_repo(key):
+    return key.split("#", 1)[0]
+
+
 def component_name_of(ref):
     return ref.rsplit("/", 1)[-1].rsplit(":", 1)[0]
 
@@ -142,6 +158,24 @@ def read_lines(dir_path):
         if component_name_of(ref) in EXCLUDED_COMPONENTS:
             continue
         pairs.append((ref, rest))
+    return pairs
+
+
+def read_prime_lines(dir_path):
+    """(ref, rest) pairs from <dir>/prime-images.txt, the Prime-only tags
+    gen-prime-images found for this release. They are swept and published in
+    the catalog, but kept out of the release's own scan.json and page."""
+    path = os.path.join(dir_path, "prime-images.txt")
+    if not os.path.isfile(path):
+        return []
+    pairs = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            pairs.append((parts[0], parts[1] if len(parts) > 1 else ""))
     return pairs
 
 
@@ -302,59 +336,70 @@ def tag_findings(result):
 
 def write_tag_files(results, repo_range, repo_current_tags, out_dir, repo_skipped=None):
     """One file per component repo, tags/<repo path>.json, holding an entry
-    for every tag the sweep scanned -- not just the ones releases pin."""
+    for every tag the sweep scanned -- not just the ones releases pin. A repo
+    with a Prime tag family has both families in the one file: Prime tags carry
+    "edition": "prime" and their own range under "prime_range"."""
+    by_repo = {}
+    for skey in repo_current_tags:
+        by_repo.setdefault(real_repo(skey), []).append(skey)
     index = []
-    for repo, current_tags in sorted(repo_current_tags.items()):
-        tags_range = repo_range.get(repo)
-        complete = bool(tags_range)
-        skipped = set((repo_skipped or {}).get(repo) or [])
-        tags = [t for t in (tags_range if complete else sorted(current_tags)) if t not in skipped]
-        entries = {}
-        for t in tags:
-            res = results.get(f"{repo}:{t}")
-            if res is None:
-                entries[t] = {"scan_failed": True, "findings": []}
-            else:
-                entries[t] = {"findings": tag_findings(res)}
-        if complete:
-            # alias sets still affected at each tag; a failed tag is skipped,
-            # as in fix_info.json, so one missing build doesn't hide a fix.
-            affected_at = {
-                t: {i for r in e["findings"] if r["status"] == "affected" for i in r["ids"]}
-                for t, e in entries.items() if not e.get("scan_failed")
-            }
-            for i, t in enumerate(tags):
-                for rec in entries[t]["findings"]:
-                    if rec["status"] != "affected":
-                        continue
-                    for later in tags[i + 1:]:
-                        later_aff = affected_at.get(later)
-                        if later_aff is None:
+    for repo, skeys in sorted(by_repo.items()):
+        skeys.sort(key=lambda k: k.endswith("#prime"))  # public family first
+        entries, streams, all_skipped = {}, [], set()
+        for skey in skeys:
+            prime = skey.endswith("#prime")
+            tags_range = repo_range.get(skey)
+            complete = bool(tags_range)
+            skipped = set((repo_skipped or {}).get(skey) or [])
+            tags = [t for t in (tags_range if complete else sorted(repo_current_tags[skey])) if t not in skipped]
+            stream = {}
+            for t in tags:
+                res = results.get(f"{repo}:{t}")
+                stream[t] = {"scan_failed": True, "findings": []} if res is None else {"findings": tag_findings(res)}
+                if prime:
+                    stream[t]["edition"] = "prime"
+            if complete:
+                # alias sets still affected at each tag; a failed tag is skipped,
+                # as in fix_info.json, so one missing build doesn't hide a fix.
+                affected_at = {
+                    t: {i for r in e["findings"] if r["status"] == "affected" for i in r["ids"]}
+                    for t, e in stream.items() if not e.get("scan_failed")
+                }
+                for i, t in enumerate(tags):
+                    for rec in stream[t]["findings"]:
+                        if rec["status"] != "affected":
                             continue
-                        if not any(a in later_aff for a in rec["ids"]):
-                            rec["fixed_in_tag"] = later
-                            break
+                        for later in tags[i + 1:]:
+                            later_aff = affected_at.get(later)
+                            if later_aff is None:
+                                continue
+                            if not any(a in later_aff for a in rec["ids"]):
+                                rec["fixed_in_tag"] = later
+                                break
+            entries.update(stream)
+            streams.append((complete, tags))
+            all_skipped |= skipped
+
+        def rng(complete, tags):
+            return {"complete": complete,
+                    "scanned_from": tags[0] if tags else None,
+                    "scanned_to": tags[-1] if tags else None}
+
         path = registry_stripped(repo)
-        doc = {
-            "repo": path,
-            "range": {
-                "complete": complete,
-                "scanned_from": tags[0] if tags else None,
-                "scanned_to": tags[-1] if tags else None,
-            },
-            "tags": entries,
-        }
-        if skipped:
+        doc = {"repo": path, "range": rng(*streams[0]), "tags": entries}
+        if len(streams) > 1:
+            doc["prime_range"] = rng(*streams[1])
+        if all_skipped:
             # Absent from "tags" on purpose, not because they don't exist or
             # failed: a consumer must treat these as unknown, not as clean.
             doc["selection"] = "pinned+latest-per-version"
-            doc["skipped"] = sorted(skipped)
+            doc["skipped"] = sorted(all_skipped)
         dest = os.path.join(out_dir, "tags", path + ".json")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, separators=(",", ":"))
         index.append({"repo": path, "file": f"tags/{path}.json",
-                      "complete": complete, "tags": len(entries)})
+                      "complete": all(c for c, _ in streams), "tags": len(entries)})
     with open(os.path.join(out_dir, "tags", "index.json"), "w", encoding="utf-8") as fh:
         json.dump(index, fh, separators=(",", ":"))
     print(f"  wrote {len(index)} per-tag file(s) under {out_dir}/tags/")
@@ -429,6 +474,9 @@ def main():
     for pairs in release_lines.values():
         for ref, rest in pairs:
             rest_by_ref.setdefault(ref, rest)
+    for d in dirs:  # Prime-only tags: swept, but not part of any release's own report
+        for ref, rest in read_prime_lines(d):
+            rest_by_ref.setdefault(ref, rest)
     all_current_refs = sorted(rest_by_ref)
 
     # --- Resolve each component's full tag history ---------------------
@@ -471,7 +519,7 @@ def main():
     repo_latest_tag = {}
     repo_current_tags = {}
     for e in tag_entries:
-        repo = repo_of(e["image"])
+        repo = stream_key(repo_of(e["image"]), e["current_tag"])
         repo_current_tags.setdefault(repo, set()).add(e["current_tag"])
         if e.get("all_tags"):
             repo_all_tags.setdefault(repo, e["all_tags"])
@@ -481,9 +529,10 @@ def main():
     scan_pairs = {}       # ref -> rest, everything that needs scanning
     repo_range = {}       # repo -> ordered list of tags actually covered, or None
     repo_skipped = {}     # repo -> tags inside the range deliberately not scanned
-    for repo, current_tags in repo_current_tags.items():
-        all_tags = repo_all_tags.get(repo)
-        latest_tag = repo_latest_tag.get(repo)
+    for skey, current_tags in repo_current_tags.items():
+        repo = real_repo(skey)
+        all_tags = repo_all_tags.get(skey)
+        latest_tag = repo_latest_tag.get(skey)
         rest = next((rest_by_ref[f"{repo}:{t}"] for t in current_tags if f"{repo}:{t}" in rest_by_ref), "")
 
         tags_range = None
@@ -495,9 +544,9 @@ def main():
             except ValueError:
                 tags_range = None  # a current tag or latest isn't in the published list
 
-        repo_range[repo] = tags_range
+        repo_range[skey] = tags_range
         tags_to_scan, skipped = tags_to_scan_for(repo, tags_range, current_tags)
-        repo_skipped[repo] = skipped
+        repo_skipped[skey] = skipped
         for t in tags_to_scan:
             scan_pairs.setdefault(f"{repo}:{t}", rest)
 
@@ -555,9 +604,10 @@ def main():
     # finding a later one that did fix it.
     print("=== Computing fix tags from the sweep ===")
     fix_info = {}
-    for repo, current_tags in repo_current_tags.items():
-        latest_tag = repo_latest_tag.get(repo)
-        tags_range = repo_range.get(repo)
+    for skey, current_tags in repo_current_tags.items():
+        repo = real_repo(skey)
+        latest_tag = repo_latest_tag.get(skey)
+        tags_range = repo_range.get(skey)
         for current_tag in current_tags:
             ref = f"{repo}:{current_tag}"
             if not latest_tag:

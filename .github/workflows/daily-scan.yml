@@ -37,6 +37,9 @@ env:
   # Hub pull limits; also where -prime tags live). Names in the output stay
   # docker.io/... -- see SCAN_REGISTRY in build-matrix-scan.py.
   SCAN_REGISTRY: registry.rancher.com
+  # Where RKE2 Prime publishes its per-release image lists; gen-prime-images
+  # reads them to find Prime-only tags (e.g. nginx-ingress-controller -primeN).
+  RKE2_PRIME_ARTIFACTS: https://prime.ribs.rancher.io/
 
 jobs:
   # The sweep is split across SHARDS parallel jobs:

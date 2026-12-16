@@ -221,6 +221,25 @@ def release_images(dir_path):
     return [{"repo": r, "tag": t} for r, t in sorted(seen)]
 
 
+def release_prime_images(dir_path):
+    """Prime-only tags for the release (<dir>/prime-images.txt, written by
+    gen-prime-images): images a Prime cluster runs that the public list doesn't
+    name. Same {repo, tag} shape as "images"; [] when there are none."""
+    path = os.path.join(dir_path, "prime-images.txt")
+    if not os.path.isfile(path):
+        return []
+    seen = {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            rt = repo_and_tag(line.split(None, 1)[0])
+            if rt:
+                seen[rt] = None
+    return [{"repo": r, "tag": t} for r, t in sorted(seen)]
+
+
 def write_release_files(releases, reports_dir, out_dir):
     """releases/index.json (newest first) and releases/<slug>.json, tag-only so
     they can't go stale between scans: the catalog under tags/ holds the CVEs."""
@@ -234,7 +253,9 @@ def write_release_files(releases, reports_dir, out_dir):
             continue
         fname = f"{rel['slug']}.json"
         with open(os.path.join(rel_dir, fname), "w", encoding="utf-8") as fh:
-            json.dump({"release": rel["tag"], "images": images}, fh, separators=(",", ":"))
+            json.dump({"release": rel["tag"], "images": images,
+                       "prime_images": release_prime_images(os.path.join(reports_dir, rel["slug"]))},
+                      fh, separators=(",", ":"))
         index.append({"release": rel["tag"], "file": f"releases/{fname}"})
     with open(os.path.join(rel_dir, "index.json"), "w", encoding="utf-8") as fh:
         json.dump(index, fh, separators=(",", ":"))

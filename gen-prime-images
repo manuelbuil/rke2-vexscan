@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""gen-prime-images -- find the RKE2 Prime tags a release ships that the public
+release image lists don't, and write them to <release-dir>/prime-images.txt in
+the same "ref [assertion]" format as fleet.txt.
+
+Usage: gen-prime-images <rke2-release-tag> <release-dir>
+
+RKE2 Prime clusters run different tags for some images than the public lists
+name (e.g. rancher/nginx-ingress-controller:v1.15.2-prime7 against
+v1.14.5-hardened2). Prime publishes its own per-release lists under
+$RKE2_PRIME_ARTIFACTS/rke2/<release>/ :
+  v1.36 and later  rke2-images-ingress-nginx.linux-amd64.txt
+  before v1.36     rke2-images-all.linux-amd64.txt
+If RKE2_PRIME_ARTIFACTS is unset this does nothing (the enrichment is optional),
+and a list that cannot be fetched is a warning, not an error.
+
+Only repos in PRIME_REPOS are taken from those lists. Extend it to sweep more
+Prime-only images (hardened-calico-*, the vSphere/oVirt CSI drivers, ...).
+
+Python 3.8+, standard library only.
+"""
+
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PRIME_REPOS = {"rancher/nginx-ingress-controller", "rancher/kube-webhook-certgen"}
+
+
+def repo_and_tag(ref):
+    name, sep, tag = ref.split("@", 1)[0].rpartition(":")
+    if not sep or "/" in tag:
+        return None
+    first, _, rest = name.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        name = rest
+    return name, tag
+
+
+def main():
+    if len(sys.argv) != 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    release, dir_path = sys.argv[1], sys.argv[2]
+    base = os.environ.get("RKE2_PRIME_ARTIFACTS", "").strip().rstrip("/")
+    if not base:
+        return 0
+    m = re.match(r"^v(\d+)\.(\d+)\.", release)
+    if not m:
+        print(f"gen-prime-images: {release!r} doesn't look like an RKE2 release tag; skipping", file=sys.stderr)
+        return 0
+    name = "rke2-images-ingress-nginx" if (int(m[1]), int(m[2])) >= (1, 36) else "rke2-images-all"
+    url = f"{base}/rke2/{urllib.parse.quote(release, safe='')}/{name}.linux-amd64.txt"
+    try:
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            body = resp.read().decode("utf-8")
+    except (urllib.error.URLError, OSError) as exc:
+        print(f"gen-prime-images: {release}: could not fetch {url}: {exc}", file=sys.stderr)
+        return 0
+
+    # What the public fleet list already names, and the assertion each repo's
+    # image uses there (same image layout, so the Prime tag reuses it).
+    public, assertion = set(), {}
+    fleet = os.path.join(dir_path, "fleet.txt")
+    if os.path.isfile(fleet):
+        with open(fleet, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 1)
+                rt = repo_and_tag(parts[0])
+                if rt:
+                    public.add(rt)
+                    if len(parts) > 1:
+                        assertion.setdefault(rt[0], parts[1])
+
+    out, seen = [], set()
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        rt = repo_and_tag(line.split(None, 1)[0])
+        if not rt or rt[0] not in PRIME_REPOS or rt in public or rt in seen:
+            continue
+        seen.add(rt)
+        rest = assertion.get(rt[0], "")
+        out.append(f"docker.io/{rt[0]}:{rt[1]}" + (f"  {rest}" if rest else ""))
+
+    path = os.path.join(dir_path, "prime-images.txt")
+    if out:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"# Prime-only tags for {release}, from {url}\n" + "\n".join(sorted(out)) + "\n")
+    elif os.path.isfile(path):
+        os.remove(path)
+    print(f"  prime: {len(out)} Prime-only image(s) for {release}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

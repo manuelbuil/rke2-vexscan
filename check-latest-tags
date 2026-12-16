@@ -94,7 +94,10 @@ repo_override() {
 tag_regex_override() {
     case "$1" in
         kube-webhook-certgen|nginx-ingress-controller)
-            if [[ "$use_prime_ingress" == "true" ]]; then
+            # An image's own tag decides its family: a -primeN tag is swept
+            # against the Prime build history even without --prime, so one run
+            # can cover a public and a Prime pin of the same repo.
+            if [[ "$use_prime_ingress" == "true" || "${2:-}" =~ -prime[0-9]+$ ]]; then
                 echo '^v[0-9]+\.[0-9]+\.[0-9]+-prime[0-9]+$'
             else
                 echo '^v[0-9]+\.[0-9]+\.[0-9]+-hardened[0-9]+$'
@@ -157,7 +160,7 @@ find_build_repo_and_latest_tag() {
         candidates+=("$override_repo")
     fi
 
-    tag_regex="$(tag_regex_override "$image_name")"
+    tag_regex="$(tag_regex_override "$image_name" "${2:-}")"
 
     candidates+=("image-build-${image_name}")
 
@@ -239,7 +242,7 @@ while IFS= read -r image; do
     image_name="${parsed%%|*}"
     current_tag="${parsed##*|}"
 
-    repo_latest=$(find_build_repo_and_latest_tag "$image_name" || true)
+    repo_latest=$(find_build_repo_and_latest_tag "$image_name" "$current_tag" || true)
     IFS='|' read -r build_repo latest_tag all_tags <<<"$repo_latest"
 
     if [[ -z "$build_repo" || -z "$latest_tag" ]]; then
