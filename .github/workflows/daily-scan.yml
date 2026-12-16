@@ -10,6 +10,11 @@ on:
         required: false
         type: string
         default: '1.36 1.37'
+      shards:
+        description: 'Number of parallel scan shards'
+        required: false
+        type: string
+        default: '3'
 
 permissions:
   contents: read
@@ -28,11 +33,70 @@ env:
   # 2026-10-15; every earlier vexscan version 404s against it and silently
   # reports every finding as UNKNOWN severity instead of erroring).
   VEXSCAN_VERSION: v0.24.5
+  # Scan rancher/* from registry.rancher.com instead of Docker Hub (no Docker
+  # Hub pull limits; also where -prime tags live). Names in the output stay
+  # docker.io/... -- see SCAN_REGISTRY in build-matrix-scan.py.
+  SCAN_REGISTRY: registry.rancher.com
 
 jobs:
+  # The sweep is split across SHARDS parallel jobs:
+  #   plan  -> fleet lists, tag histories, shard batches (balanced by cost)
+  #   scan  -> one vexscan run per shard, in parallel
+  #   merge -> per-release reports, fix_info.json, tags/, releases/, site
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+
+      - name: Install PyYAML and Helm
+        uses: azure/setup-helm@v4
+      - run: pip install pyyaml
+
+      - name: Log in to Docker Hub
+        # Still needed here: gen-rke2-vexscan reads each release's image
+        # metadata from Docker Hub (far fewer requests than the sweep, which
+        # now pulls from registry.rancher.com). Requires the DOCKERHUB_USERNAME
+        # / DOCKERHUB_TOKEN repo secrets; rotate the token if this starts failing.
+        run: skopeo login docker.io -u "${{ secrets.DOCKERHUB_USERNAME }}" -p "${{ secrets.DOCKERHUB_TOKEN }}"
+
+      - name: Plan the sweep
+        env:
+          # check-latest-tags resolves each image's build repo's full tag
+          # history via the GitHub API; this authenticates those calls so
+          # ~100+ components don't hit the 60/hour anonymous rate limit.
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_PY_ARGS: --plan ${{ inputs.shards || '3' }}
+        run: |
+          chmod +x list-releases scan-matrix.sh build-matrix-scan.py generate_site.py check-latest-tags gen-rke2-vexscan
+          ./list-releases ${{ inputs.minors || '1.36 1.37' }} | ./scan-matrix.sh
+
+      - id: m
+        run: |
+          echo "matrix={\"shard\":[$(seq -s, 0 $(( ${{ inputs.shards || '3' }} - 1 )))]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan
+          path: reports/releases
+          retention-days: 3
+
   scan:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -40,46 +104,69 @@ jobs:
         with:
           go-version: 'stable'
 
-      - name: Install vexscan
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install vexscan and govulncheck
+        # govulncheck enables vexscan's symbol-reachability check (otherwise skipped).
+        # vexscan v0.24.2 is the floor for --prefer-vendor suse (see VEXSCAN_VERSION).
         run: |
           go install "github.com/cwayne18/vexscan@${VEXSCAN_VERSION}"
+          go install golang.org/x/vuln/cmd/govulncheck@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Install govulncheck
-        # Enables vexscan's govulncheck symbol-reachability check (otherwise skipped).
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
 
       - name: Install skopeo
         run: sudo apt-get update && sudo apt-get install -y skopeo
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: reports/releases
+
+      - name: Scan shard ${{ matrix.shard }}
+        run: |
+          python3 build-matrix-scan.py --scan-shard \
+            reports/releases/_shard-${{ matrix.shard }}.txt \
+            reports/releases/_shard-${{ matrix.shard }}.scan.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: reports/releases/_shard-${{ matrix.shard }}.scan.json
+          retention-days: 3
+
+  merge:
+    needs: [plan, scan]
+    # Merge even if a shard job failed outright: its images then show up as
+    # "not scanned" failures instead of losing the whole run.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
 
-      - name: Install PyYAML and Helm
-        uses: azure/setup-helm@v4
-      - run: pip install pyyaml
+      - uses: actions/download-artifact@v4
+        with:
+          name: plan
+          path: reports/releases
 
-      - name: Log in to Docker Hub
-        # Anonymous pulls hit Docker Hub's rate limit well before this matrix
-        # (100+ unique images across every scanned release) finishes -- it
-        # fails as a misleading "unauthorized: incorrect username or
-        # password" on perfectly public images, not as a quota message.
-        # Requires the DOCKERHUB_USERNAME / DOCKERHUB_TOKEN repo secrets
-        # (a Docker Hub access token, Account Settings -> Security); rotate
-        # the token if this step starts failing.
-        run: skopeo login docker.io -u "${{ secrets.DOCKERHUB_USERNAME }}" -p "${{ secrets.DOCKERHUB_TOKEN }}"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: reports/releases
+          merge-multiple: true
 
-      - name: Scan the release matrix
-        env:
-          # check-latest-tags resolves each image's build repo's full tag
-          # history via the GitHub API; this authenticates those calls so
-          # ~100+ components don't hit the 60/hour anonymous rate limit.
-          GH_TOKEN: ${{ github.token }}
+      - name: Build reports
         run: |
-          chmod +x list-releases scan-matrix.sh build-matrix-scan.py generate_site.py check-latest-tags gen-rke2-vexscan
-          ./list-releases ${{ inputs.minors || '1.36 1.37' }} | ./scan-matrix.sh
+          chmod +x generate_site.py build-matrix-scan.py
+          dirs=()
+          for d in reports/releases/*/; do [ -f "$d/release.txt" ] && dirs+=("${d%/}"); done
+          python3 build-matrix-scan.py --merge "${dirs[@]}"
 
       - name: Render site
         run: python3 generate_site.py reports/releases site
@@ -114,7 +201,7 @@ jobs:
     # that the artifact is reliably indexed by the time deploy-pages looks
     # for it; this is the pattern GitHub's own Pages-via-Actions templates
     # use for the same reason.
-    needs: scan
+    needs: merge
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
