@@ -33,6 +33,7 @@ Python 3.8+, standard library only, matching the rest of this project.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -81,6 +82,29 @@ def results_by_target(doc):
             r["target"] = from_scan_target(r["target"])
             out[r["target"]] = r
     return out
+
+
+# Repos where only the tags releases pin, plus the latest build of each
+# version (the tag minus its -buildYYYYMMDD suffix), are scanned. The builds in
+# between are skipped: they are rebuilds of the same upstream version, a fix
+# always points at a scanned tag, so nobody is ever offered an in-between one.
+# Everything downstream (fix tags, tags/ files) treats a skipped tag like a tag
+# that failed to scan, so fix_info.json still resolves to the next scanned tag.
+# Off for every other repo for now; they are cheap to scan in full.
+SKIP_INTERMEDIATE_BUILDS = {"docker.io/rancher/hardened-calico"}
+
+
+def tags_to_scan_for(repo, tags_range, current_tags):
+    """Return (tags to scan, tags skipped) for one component."""
+    if not tags_range:
+        return sorted(current_tags), []
+    if repo not in SKIP_INTERMEDIATE_BUILDS:
+        return list(tags_range), []
+    latest_of = {}
+    for t in tags_range:  # tags_range is in version order, so the last wins
+        latest_of[re.sub(r"-build\d+$", "", t)] = t
+    keep = set(current_tags) | set(latest_of.values())
+    return [t for t in tags_range if t in keep], [t for t in tags_range if t not in keep]
 
 
 def component_name_of(ref):
@@ -276,14 +300,15 @@ def tag_findings(result):
     return out
 
 
-def write_tag_files(results, repo_range, repo_current_tags, out_dir):
+def write_tag_files(results, repo_range, repo_current_tags, out_dir, repo_skipped=None):
     """One file per component repo, tags/<repo path>.json, holding an entry
     for every tag the sweep scanned -- not just the ones releases pin."""
     index = []
     for repo, current_tags in sorted(repo_current_tags.items()):
         tags_range = repo_range.get(repo)
         complete = bool(tags_range)
-        tags = tags_range if complete else sorted(current_tags)
+        skipped = set((repo_skipped or {}).get(repo) or [])
+        tags = [t for t in (tags_range if complete else sorted(current_tags)) if t not in skipped]
         entries = {}
         for t in tags:
             res = results.get(f"{repo}:{t}")
@@ -319,6 +344,11 @@ def write_tag_files(results, repo_range, repo_current_tags, out_dir):
             },
             "tags": entries,
         }
+        if skipped:
+            # Absent from "tags" on purpose, not because they don't exist or
+            # failed: a consumer must treat these as unknown, not as clean.
+            doc["selection"] = "pinned+latest-per-version"
+            doc["skipped"] = sorted(skipped)
         dest = os.path.join(out_dir, "tags", path + ".json")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "w", encoding="utf-8") as fh:
@@ -337,15 +367,33 @@ def write_batch(pairs_by_ref, path):
             fh.write(f"{ref} {rest}\n" if rest else f"{ref}\n")
 
 
+def load_shard_weights():
+    path = os.path.join(SCRIPT_DIR, "shard-weights.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            w = json.load(fh)
+    except (OSError, ValueError):
+        w = {}
+    return w, float(w.get("default", 10))
+
+
 def make_shards(scan_pairs, n):
-    """Greedy-balance whole repos across n shards (largest repo first). Tags of
-    one repo share base layers, so keeping them together saves pulls."""
-    by_repo = {}
-    for ref, rest in scan_pairs.items():
-        by_repo.setdefault(repo_of(ref), {})[ref] = rest
+    """Spread images over n shards by estimated cost (shard-weights.json, seconds
+    per image by repo), heaviest first into the currently lightest shard. Plain
+    image counts balance badly: one calico image costs about six etcd images."""
+    weights, default = load_shard_weights()
+
+    def weight(ref):
+        return float(weights.get(repo_of(ref).rsplit("/", 1)[-1], default))
+
     shards = [{} for _ in range(n)]
-    for repo in sorted(by_repo, key=lambda r: -len(by_repo[r])):
-        min(shards, key=len).update(by_repo[repo])
+    load = [0.0] * n
+    for ref in sorted(scan_pairs, key=lambda r: (-weight(r), r)):
+        k = min(range(n), key=lambda i: (load[i], i))
+        shards[k][ref] = scan_pairs[ref]
+        load[k] += weight(ref)
+    for k, total in enumerate(load):
+        print(f"  shard {k}: estimated {total / 60:.1f} min")
     return shards
 
 
@@ -432,6 +480,7 @@ def main():
 
     scan_pairs = {}       # ref -> rest, everything that needs scanning
     repo_range = {}       # repo -> ordered list of tags actually covered, or None
+    repo_skipped = {}     # repo -> tags inside the range deliberately not scanned
     for repo, current_tags in repo_current_tags.items():
         all_tags = repo_all_tags.get(repo)
         latest_tag = repo_latest_tag.get(repo)
@@ -447,12 +496,14 @@ def main():
                 tags_range = None  # a current tag or latest isn't in the published list
 
         repo_range[repo] = tags_range
-        tags_to_scan = tags_range if tags_range else current_tags
+        tags_to_scan, skipped = tags_to_scan_for(repo, tags_range, current_tags)
+        repo_skipped[repo] = skipped
         for t in tags_to_scan:
             scan_pairs.setdefault(f"{repo}:{t}", rest)
 
+    n_skipped = sum(len(v) for v in repo_skipped.values())
     print(f"  {len(repo_current_tags)} component(s), {len(all_current_refs)} pinned reference(s), "
-          f"{len(scan_pairs)} image(s) to scan (exhaustive per-component ranges)")
+          f"{len(scan_pairs)} image(s) to scan ({n_skipped} intermediate build(s) skipped)")
 
     if plan_shards:
         for k, shard in enumerate(make_shards(scan_pairs, plan_shards)):
@@ -545,7 +596,7 @@ def main():
     print(f"  wrote {fix_info_path}")
 
     print("=== Writing per-tag files ===")
-    write_tag_files(results, repo_range, repo_current_tags, WORK_DIR)
+    write_tag_files(results, repo_range, repo_current_tags, WORK_DIR, repo_skipped)
 
     return 0
 

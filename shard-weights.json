@@ -1,0 +1,20 @@
+{
+  "_comment": "Rough seconds to scan one image of each repo (vexscan pull + analysis), measured from a parallel-workflow run. Only used to balance shards, so approximate is fine; repos not listed use \"default\".",
+  "default": 10,
+  "hardened-calico": 41,
+  "hardened-traefik": 18,
+  "hardened-snapshot-controller": 14,
+  "klipper-helm": 13,
+  "hardened-coredns": 11,
+  "hardened-dns-node-cache": 10,
+  "rke2-cloud-provider": 10,
+  "hardened-cni-plugins": 9,
+  "hardened-flannel": 8,
+  "hardened-k8s-metrics-server": 8,
+  "hardened-etcd": 7,
+  "klipper-lb": 7,
+  "hardened-addon-resizer": 6,
+  "hardened-cluster-autoscaler": 6,
+  "rke2-security-responder": 5,
+  "mirrored-pause": 3
+}
