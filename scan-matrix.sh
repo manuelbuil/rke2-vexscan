@@ -71,7 +71,7 @@ for tag in "${tags[@]}"; do
     echo "$tag" > "$dir/release.txt"
 
     echo "--- $tag -> $dir/fleet.txt ---"
-    if "$script_dir/gen-rke2-vexscan" "$tag" -o "$dir/fleet.txt" --lists default; then
+    if "$script_dir/gen-rke2-vexscan" "$tag" -o "$dir/fleet.txt" --lists default,ingress-nginx; then
         dirs+=("$dir")
     else
         echo "WARNING: gen-rke2-vexscan failed for $tag; it will be scanned on its own, without entrypoint=/roots= assertions, and will not share the de-duplicated batch" >&2
