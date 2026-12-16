@@ -151,7 +151,7 @@ def filter_fixed_only(doc):
             result["findings"] = [f for f in (result.get("findings") or []) if has_fix(f)]
 
 
-def run_vexscan(batch_file, out_file):
+def run_vexscan(batch_file, out_file, stream=False):
     args = [
         "vexscan",
         "--images-from", batch_file,
@@ -162,8 +162,18 @@ def run_vexscan(batch_file, out_file):
         "--format", "json",
     ]
     print(f"  running: {' '.join(args)} > {out_file}")
+    stderr_lines = []
     with open(out_file, "w", encoding="utf-8") as out:
-        proc = subprocess.run(args, stdout=out, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(args, stdout=out, stderr=subprocess.PIPE, text=True)
+        # Read stderr line by line. With stream=True (the CI shard jobs) each
+        # line is echoed as it arrives, so the job log's own per-line
+        # timestamps show how long every image took to pull and scan.
+        for line in proc.stderr:
+            stderr_lines.append(line)
+            if stream:
+                print(f"    [vexscan] {line.rstrip()}", flush=True)
+        proc.wait()
+    stderr_text = "".join(stderr_lines)
     # Batch mode exits 1 whenever any image in the batch could not be pulled
     # or was scanned incompletely -- the JSON is still written, with those
     # images recorded under "failures" rather than "results" (see vexscan's
@@ -171,13 +181,13 @@ def run_vexscan(batch_file, out_file):
     # scan.sh itself only checks the output file is non-empty, not the exit
     # code, for the same reason. A *missing/empty* file is the real failure.
     if not os.path.isfile(out_file) or os.path.getsize(out_file) == 0:
-        sys.stderr.write(proc.stderr)
+        sys.stderr.write(stderr_text)
         raise SystemExit(f"vexscan produced no output for {batch_file} (exit {proc.returncode})")
     # vexscan's stderr is otherwise swallowed (it is piped, not inherited), so
     # surface its per-image errors here, de-duplicated and truncated: without
     # this the job log only says "some images were not scanned".
     errors = []
-    for line in proc.stderr.splitlines():
+    for line in stderr_text.splitlines():
         line = line.strip()
         if line.lower().startswith("error") and line not in errors:
             errors.append(line)
@@ -353,7 +363,7 @@ def main():
     merge = False
     if args[:1] == ["--scan-shard"] and len(args) == 3:
         os.makedirs(os.path.dirname(os.path.abspath(args[2])), exist_ok=True)
-        run_vexscan(args[1], args[2])
+        run_vexscan(args[1], args[2], stream=True)
         return 0
     if args[:1] == ["--plan"] and len(args) >= 3:
         plan_shards, args = int(args[1]), args[2:]
